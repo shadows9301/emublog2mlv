@@ -431,10 +431,21 @@ def knock_events(log, gap_s=0.3, low_load_map=60):
         tail_end = g[-1]
         while tail_end + 1 < len(rows) and rows[tail_end + 1]["Time"] - rows[g[-1]]["Time"] <= 0.3:
             tail_end += 1
-        ign_min = min(rows[k]["IgnitionAngle"] for k in range(g[0], tail_end + 1))
+        win = range(g[0], tail_end + 1)
+        ign_min = min(rows[k]["IgnitionAngle"] for k in win)
+        # knock retard = table angle - actual angle (the table itself moves with
+        # RPM / MAP during a tip-in, so "angle before - angle min" over-states it)
+        if "IgnFromTable" in rows[g[0]]:
+            retard = max(rows[k]["IgnFromTable"] - rows[k]["IgnitionAngle"] for k in win)
+        else:
+            retard = before["IgnitionAngle"] - ign_min
+        cel_end = min(len(rows), tail_end + 1 + 50)  # CEL shows up ~0.1-0.3 s later
+        cel = any(int(rows[k].get("CheckEngineCode", 0)) & CEL_KNOCK_BIT
+                  for k in range(g[0], cel_end))
         mask = 0
         for r in seg:
             mask |= int(r.get("KnockIgnEvent", 0))
+        low = peak["RPM"] < 600 or peak["MAP"] < low_load_map
         events.append({
             "t_start": round(seg[0]["Time"], 3), "t_end": round(seg[-1]["Time"], 3),
             "samples": len(seg),
@@ -443,13 +454,146 @@ def knock_events(log, gap_s=0.3, low_load_map=60):
             "knock_level_max": round(peak.get("KnockLevel", 0), 3),
             "engine_noise": round(peak.get("KnockEngineNoise", 0), 3),
             "ign_before": before["IgnitionAngle"], "ign_min": ign_min,
-            "retard_deg": round(before["IgnitionAngle"] - ign_min, 1),
+            "retard_deg": round(max(retard, 0), 1),
+            "ecu_retarded": retard >= 1.0,
+            "cel_knock": bool(cel),
             "ign_event_mask": mask, "cylinders": _cylinders(mask),
-            "likely_noise": peak["RPM"] < 600 or peak["MAP"] < low_load_map,
+            # the ECU acted on it (retard or CEL) -> not noise, whatever the load
+            "likely_noise": low and not cel and retard < 1.0,
         })
     return {"events": events,
             "real_candidates": sum(1 for e in events if not e["likely_noise"]),
-            "note": "cylinders assume KnockIgnEvent is a per-cylinder bitmask (tentative)"}
+            "note": "cylinders assume KnockIgnEvent is a per-cylinder bitmask (tentative); "
+                    "retard_deg = max(IgnFromTable - IgnitionAngle) over the event + 0.3 s"}
+
+
+# ------------------------------------------------------------ check engine
+CEL_KNOCK_BIT = 0x80  # seen only right after knock retard (2 of 2 cases, fw 2.176)
+CEL_BITS = {0x80: "knock (inferred)"}
+
+
+def cel_events(log):
+    """Spans where ``CheckEngineCode`` is non-zero, with the bits decoded where
+    known (only 0x80 = knock so far; other bits are reported raw)."""
+    rows = _rows(log)
+    if rows and "CheckEngineCode" not in rows[0]:
+        raise ValueError("log has no CheckEngineCode channel (needs emublog2mlv >= 1.5.0)")
+    out, cur = [], None
+    for i, r in enumerate(rows):
+        code = int(r["CheckEngineCode"])
+        if code and cur and code == cur["code"] and r["Time"] - rows[cur["_last"]]["Time"] < 0.5:
+            cur["_last"] = i
+            continue
+        if cur:
+            cur["t_end"] = round(rows[cur.pop("_last")]["Time"], 3)
+            out.append(cur)
+            cur = None
+        if code:
+            cur = {"t_start": round(r["Time"], 3), "code": code,
+                   "bits": [CEL_BITS.get(1 << b, f"bit{b} (unknown)")
+                            for b in range(8) if code >> b & 1],
+                   "rpm": round(r["RPM"]), "map": round(r["MAP"]),
+                   "clt": r.get("CLT"), "battery_v": round(r.get("BatteryVoltage", 0), 2),
+                   "_last": i}
+    if cur:
+        cur["t_end"] = round(rows[cur.pop("_last")]["Time"], 3)
+        out.append(cur)
+    return {"events": out, "known_bits": {hex(k): v for k, v in CEL_BITS.items()}}
+
+
+# ------------------------------------------------------------ trigger / sync
+def _rpm_anomalies(rows, jump=800, back=300, saw_rpm=250, saw_n=4):
+    """One-sample RPM spikes, drops to 0 while running, and saw-tooth runs."""
+    out = []
+    for i in range(1, len(rows) - 1):
+        p, c, n = rows[i - 1]["RPM"], rows[i]["RPM"], rows[i + 1]["RPM"]
+        if abs(c - p) > jump and abs(n - p) < back:
+            out.append({"t": round(rows[i]["Time"], 3), "kind": "spike",
+                        "rpm": [round(p), round(c), round(n)]})
+        elif p > 500 and c == 0 and n > 500:
+            out.append({"t": round(rows[i]["Time"], 3), "kind": "drop_to_zero",
+                        "rpm": [round(p), round(c), round(n)]})
+    # saw-tooth: >= saw_n consecutive sign flips with steps > saw_rpm
+    i = 1
+    while i < len(rows) - 1:
+        k = i
+        while k < len(rows) - 1:
+            d1 = rows[k]["RPM"] - rows[k - 1]["RPM"]
+            d2 = rows[k + 1]["RPM"] - rows[k]["RPM"]
+            if abs(d1) > saw_rpm and abs(d2) > saw_rpm and (d1 > 0) != (d2 > 0):
+                k += 1
+            else:
+                break
+        if k - i >= saw_n:
+            seg = rows[i - 1:k + 1]
+            out.append({"t": round(rows[i]["Time"], 3), "t_end": round(rows[k]["Time"], 3),
+                        "kind": "saw_tooth", "flips": k - i,
+                        "rpm_min": round(min(r["RPM"] for r in seg)),
+                        "rpm_max": round(max(r["RPM"] for r in seg)),
+                        "tps": round(rows[i].get("TPS", 0)), "map": round(rows[i]["MAP"])})
+        i = k + 1
+    return sorted(out, key=lambda e: e["t"])
+
+
+def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000)):
+    """Trigger / sync health from a normal log (no trigger scope needed).
+
+    * ``sync_losses`` — ``TriggerSyncStatus`` dropping below full sync (2)
+      after the engine reached it, or ``ECUState`` falling back from running.
+    * ``cam_tooth`` — on which crank tooth the cam edge is seen, per RPM band,
+      and how often it flips.  A cam edge that sits on a tooth boundary flips
+      between two neighbouring teeth; that is harmless while sync holds, but it
+      leaves no margin (VVT / sensor delay can move it further).
+    * ``rpm_anomalies`` — one-sample RPM spikes, drops to 0, saw-tooth runs.
+      Without sync errors these are usually wheel hop / wheelspin, with them
+      trigger noise.
+    """
+    rows = _rows(log)
+    has_sync = bool(rows) and "TriggerSyncStatus" in rows[0]
+    res = {"has_sync_channels": has_sync}
+    if has_sync:
+        losses, synced, prev_state = [], False, None
+        for i, r in enumerate(rows):
+            st, es = int(r["TriggerSyncStatus"]), int(r.get("ECUState", 0))
+            if st == 2:
+                synced = True
+            elif synced and r["RPM"] > 0:
+                losses.append({"t": round(r["Time"], 3), "sync_status": st,
+                               "ecu_state": es, "rpm": round(r["RPM"])})
+            if st == 0 and r["RPM"] == 0:
+                synced = False  # engine stopped: next start is a new sync
+            if prev_state == 4 and es not in (4, 1) and r["RPM"] > 0:
+                losses.append({"t": round(r["Time"], 3), "kind": "ecu_state_drop",
+                               "ecu_state": es, "rpm": round(r["RPM"])})
+            prev_state = es
+        res["sync_losses"] = losses
+        first = next((r for r in rows if int(r["TriggerSyncStatus"]) == 2), None)
+        res["first_full_sync"] = ({"t": round(first["Time"], 3), "rpm": round(first["RPM"])}
+                                  if first else None)
+        bands = []
+        run = [r for r in rows if int(r["TriggerSyncStatus"]) == 2 and r["RPM"] > 300]
+        for lo, hi in zip(rpm_bands, rpm_bands[1:]):
+            seg = [r for r in run if lo <= r["RPM"] < hi]
+            if not seg:
+                continue
+            cnt = {}
+            for r in seg:
+                cnt[int(r["CamSyncTooth"])] = cnt.get(int(r["CamSyncTooth"]), 0) + 1
+            flips = sum(1 for a, b in zip(seg, seg[1:])
+                        if a["CamSyncTooth"] != b["CamSyncTooth"])
+            bands.append({"rpm_from": lo, "rpm_to": hi, "samples": len(seg),
+                          "teeth": dict(sorted(cnt.items())), "flips": flips})
+        teeth = sorted({t for b in bands for t in b["teeth"]})
+        res["cam_tooth"] = {"bands": bands, "teeth_seen": teeth,
+                            "on_boundary": len(teeth) > 1}
+    res["rpm_anomalies"] = _rpm_anomalies(rows)
+    if has_sync:
+        res["verdict"] = ("sync lost while running - check trigger wiring / sensors"
+                          if res["sync_losses"] else
+                          "no sync loss; RPM anomalies (if any) are mechanical (wheel hop / spin)")
+    else:
+        res["verdict"] = "no sync channels in this log: only RPM anomalies checked"
+    return res
 
 
 # --------------------------------------------------------------- limiter

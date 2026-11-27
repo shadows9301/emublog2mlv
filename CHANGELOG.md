@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.0 — 2026-11-27
+
+- 7 new channels, each matched to a fw 2.176 EMU CSV export on all 34554 rows:
+  `CamSyncTooth` (u8 @ 91), `TriggerSyncStatus` (bits 0-1 of byte 219:
+  0 none / 1 partial / 2 full), `ECUState` (bits 2-4 of byte 219; 1 key-on,
+  2 cranking, 3 afterstart, 4 running — meaning inferred), `AfterstartEnrich`
+  (u8 @ 33, %), `WarmupEnrich` (u8 @ 14, %), `FWarmupCorrActive` (bit 0 of
+  byte 215), `CheckEngineCode` (u8 @ 141, bitmask). New decoder kind `bits`.
+- `analysis.trigger_check()` — sync losses, cam-edge tooth per RPM band and its
+  flips, RPM anomalies (spike / drop to 0 / saw-tooth).
+- `analysis.cel_events()` — check-engine spans; bit 0x80 = knock (inferred: it
+  followed both knock retards in the sample log).
+- `knock_events()`: `retard_deg` is now max(IgnFromTable - IgnitionAngle)
+  (the old "angle before - min angle" also counted the table moving during a
+  tip-in); new `ecu_retarded` / `cel_knock`; an event the ECU acted on is never
+  `likely_noise`.
+- MCP: new tools `check_trigger`, `find_cel`.
+
 ## 1.4.0 — 2026-11-27
 
 - New `emublog2mlv.tune`: read EMU Black `.emub` tune files (XML) — firmware

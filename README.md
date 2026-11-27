@@ -75,7 +75,9 @@ Tools exposed:
 | `read_tune(tune_path, tables=None)` | VE / ignition / lambda tables + limiter settings from an `.emub` |
 | `lambda_by_cell(log_path, tune_path=None, ...)` | Measured vs target lambda per RPM x MAP cell, filtered |
 | `suggest_ve(log_path, tune_path, ...)` | Suggested `veTable` values from the log |
-| `find_knock(log_path)` | Knock events with ignition retard and cylinders |
+| `find_knock(log_path)` | Knock events with ignition retard (vs table), CEL and cylinders |
+| `find_cel(log_path)` | Check-engine spans with decoded bits |
+| `check_trigger(log_path)` | Sync losses, cam-edge tooth per RPM band, RPM spikes / saw-tooth |
 | `find_limiter(log_path, tune_path=None)` | Rev-limiter spans: tune limits per sample (main + enabled CLT/oil-temp protections) + RPM-plateau fallback (lambda there is unreliable) |
 
 Then just ask: *"Convert C:\logs\drive.emublog and tell me where lambda goes lean."*
@@ -89,6 +91,8 @@ cells = analysis.lambda_table("drive.emublog", tune_path="tune.emub")
 ve    = analysis.ve_corrections("drive.emublog", "tune.emub", min_samples=20)
 knock = analysis.knock_events("drive.emublog")
 lim   = analysis.limiter_events("drive.emublog", "tune.emub")
+trig  = analysis.trigger_check("drive.emublog")
+cel   = analysis.cel_events("drive.emublog")
 ```
 
 `lambda_table` drops samples that would mislead: engine off, CLT < 60 °C,

@@ -167,10 +167,33 @@ def find_knock(log_path: str) -> dict:
     """Grouped knock events: time, RPM, MAP, TPS, lambda, max knock level vs
     engine noise, ignition before / minimum (retard_deg) and the cylinders
     (assuming KnockIgnEvent is a per-cylinder bitmask — tentative).
-    ``likely_noise`` marks cranking / light-load events.
+    ``retard_deg`` = max(IgnFromTable - IgnitionAngle); ``cel_knock`` = the
+    ECU raised the knock check-engine bit.  ``likely_noise`` marks
+    cranking / light-load events the ECU did not act on.
     """
     _require_file(log_path)
     return analysis.knock_events(log_path)
+
+
+@mcp.tool()
+def find_cel(log_path: str) -> dict:
+    """Check-engine (CEL) spans from the ``CheckEngineCode`` channel with the
+    bits decoded where known (0x80 = knock, inferred); unknown bits are raw.
+    """
+    _require_file(log_path)
+    return analysis.cel_events(log_path)
+
+
+@mcp.tool()
+def check_trigger(log_path: str) -> dict:
+    """Trigger / sync health without a trigger scope: sync losses
+    (``TriggerSyncStatus`` < 2 while running, ``ECUState`` falling back),
+    on which crank tooth the cam edge lands per RPM band (and how often it
+    flips between neighbouring teeth), and RPM anomalies (spikes, drops to 0,
+    saw-tooth). Use it to tell trigger faults from wheel hop / wheelspin.
+    """
+    _require_file(log_path)
+    return analysis.trigger_check(log_path)
 
 
 @mcp.tool()

@@ -114,3 +114,45 @@ def test_limiter_plateau_without_tune():
     rows += [_row(1.2 + i * 0.04, TPS=100, RPM=5300 + (i % 3) * 60) for i in range(30)]
     res = analysis.limiter_events(rows)
     assert res["events"] and res["events"][0]["detector"] == "rpm_plateau"
+
+
+def test_knock_retard_vs_table_and_cel():
+    rows = [_row(i * 0.04, IgnFromTable=24.5, IgnitionAngle=24.5, MAP=40, TPS=10,
+                 CheckEngineCode=0) for i in range(60)]
+    rows[20].update(KnockLevel=1.0, KnockIgnEvent=8)
+    for i in range(21, 40):  # tip-in: table drops 4 deg, knock retard 4 more
+        rows[i].update(IgnFromTable=20.5, IgnitionAngle=16.5, MAP=95)
+    for i in range(26, 50):
+        rows[i]["CheckEngineCode"] = 0x80
+    e = analysis.knock_events(rows)["events"][0]
+    assert e["retard_deg"] == pytest.approx(4.0)  # not 8 (24.5 - 16.5)
+    assert e["cel_knock"] is True and e["ecu_retarded"] is True
+    assert e["likely_noise"] is False  # light load, but the ECU acted on it
+    cel = analysis.cel_events(rows)["events"]
+    assert len(cel) == 1 and cel[0]["code"] == 0x80 and cel[0]["bits"] == ["knock (inferred)"]
+
+
+def _trow(t, rpm, sync=2, state=4, tooth=49):
+    return _row(t, RPM=rpm, TriggerSyncStatus=sync, ECUState=state, CamSyncTooth=tooth)
+
+
+def test_trigger_check_sync_loss_and_cam_tooth():
+    rows = [_trow(0, 0, 0, 1), _trow(0.04, 200, 1, 2), _trow(0.08, 250, 2, 2)]
+    rows += [_trow(0.12 + i * 0.04, 900, tooth=49 + (i % 5 == 0)) for i in range(50)]
+    rows += [_trow(2.2, 900, sync=1, state=2)]
+    rows += [_trow(2.24 + i * 0.04, 900) for i in range(10)]
+    res = analysis.trigger_check(rows)
+    assert res["first_full_sync"]["rpm"] == 250
+    assert len([x for x in res["sync_losses"] if "sync_status" in x]) == 1
+    assert res["cam_tooth"]["teeth_seen"] == [49, 50] and res["cam_tooth"]["on_boundary"]
+    assert res["verdict"].startswith("sync lost")
+
+
+def test_trigger_check_rpm_anomalies():
+    rows = [_row(i * 0.04, RPM=3000) for i in range(40)]
+    rows[10]["RPM"] = 4500                      # spike
+    for i in range(20, 27):                     # saw-tooth
+        rows[i]["RPM"] = 3000 + (400 if i % 2 else -400)
+    kinds = [a["kind"] for a in analysis.trigger_check(rows)["rpm_anomalies"]]
+    assert "spike" in kinds and "saw_tooth" in kinds
+    assert analysis.trigger_check(rows)["has_sync_channels"] is False

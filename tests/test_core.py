@@ -134,3 +134,15 @@ def test_knock_channels_present_and_sane():
     assert r["KnockLevel"] == 0                              # no knock in a gentle cruise
     assert r["KnockEngineNoise"] == pytest.approx(1.882, abs=0.005)
     assert r["KnockIgnEvent"] == 0
+
+
+def test_bits_channels_decode():
+    rec = bytearray(core.RECORD_LEN)
+    rec[219] = 18          # 0b10010 -> sync 2, state 4
+    rec[215] = 1
+    rec[141] = 0x80
+    rec[91] = 49
+    d = core.decode_record(bytes(rec), 0)
+    assert d["TriggerSyncStatus"] == 2 and d["ECUState"] == 4
+    assert d["FWarmupCorrActive"] == 1 and d["CheckEngineCode"] == 128
+    assert d["CamSyncTooth"] == 49

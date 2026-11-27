@@ -81,6 +81,15 @@ CHANNELS = [
     ("KnockLevel",        "V",       56, "u16",  5.0 / 65280, None), # knock level (0 when no knock)
     ("KnockEngineNoise",  "V",       50, "u16",  5.0 / 65280, None), # background noise estimate
     ("KnockIgnEvent",     "",       175, "u8",   1.0,       None),  # raw; values look like a per-cylinder bitmask (tentative)
+    # added 2026-11-27 from a second fw 2.176 EMU CSV export of the same drive
+    # (34554 rows, exact match on every row).
+    ("CamSyncTooth",      "",        91, "u8",   1.0,       None),  # crank tooth on which the cam edge was seen
+    ("TriggerSyncStatus", "",       219, "bits", None,      (0, 2)), # 0 none, 1 partial, 2 full sync
+    ("ECUState",          "",       219, "bits", None,      (2, 3)), # 1 key-on, 2 cranking, 3 afterstart, 4 running (meaning inferred)
+    ("AfterstartEnrich",  "%",       33, "u8",   1.0,       None),  # 100 = none
+    ("WarmupEnrich",      "%",       14, "u8",   1.0,       None),  # 100 = none
+    ("FWarmupCorrActive", "bool",   215, "flag", None,      0),
+    ("CheckEngineCode",   "",       141, "u8",   1.0,       None),  # bitmask; 0x80 seen only right after knock retard
 ]
 
 # Derived columns appended after decode: (name, unit, fn(record) -> value).
@@ -163,6 +172,9 @@ def decode_record(body, i):
             rec[name] = (b[off] + 256 * b[off + 1]) * scale
         elif kind == "u8":
             rec[name] = b[off] * scale
+        elif kind == "bits":  # extra = (shift, width) inside the u8 at off
+            sh, w = extra
+            rec[name] = (b[off] >> sh) & ((1 << w) - 1)
         elif kind == "flag":
             word = b[off] + 256 * b[off + 1]
             rec[name] = 1 if (word >> extra) & 1 else 0
