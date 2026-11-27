@@ -99,13 +99,20 @@ def _lagged_index(times, i, lag_s):
 
 
 def soft_limit_from_tune(tune_path):
-    """Lowest active soft/hard rev limit configured in an ``.emub`` (or None)."""
+    """Main rev limit configured in an ``.emub`` (or None).
+
+    Soft limit (``revLimit``) when the soft limiter is enabled, else the hard
+    limit (``rpmLimit``).  The CLT / oil-temperature protection limits
+    (``*CLTSRevLimiter``, ``*OilTempRevLimiter``) are deliberately ignored:
+    they only apply when that protection is enabled AND the temperature is
+    outside its window, which a plain RPM threshold cannot express.
+    """
     from . import tune as _tune
     v = _tune.read_tune(tune_path)["variables"]
-    cands = [v.get("revLimit"), v.get("rpmLimit")]
+    cands = []
     if v.get("enableSoftRevLimiter"):
-        cands += [v.get("lowCLTSSoftRevLimiter"), v.get("highCLTSSoftRevLimiter")]
-    cands += [v.get("lowCLTSRevLimiter"), v.get("highCLTSRevLimiter")]
+        cands.append(v.get("revLimit"))
+    cands.append(v.get("rpmLimit"))
     cands = [c for c in cands if isinstance(c, int) and c > 1000]
     return min(cands) if cands else None
 

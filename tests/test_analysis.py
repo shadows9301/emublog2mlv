@@ -32,7 +32,7 @@ def test_interpolate_midpoint_and_clamp():
 
 
 def test_soft_limit_from_tune():
-    assert analysis.soft_limit_from_tune(TUNE) == 5700
+    assert analysis.soft_limit_from_tune(TUNE) == 7600
 
 
 def test_lambda_table_on_sample():
@@ -85,7 +85,7 @@ def test_knock_events_grouping_and_retard():
 
 
 def test_limiter_events_by_tune_limit():
-    rows = [_row(i * 0.04, TPS=100, RPM=4000 + i * 40) for i in range(60)]
+    rows = [_row(i * 0.04, TPS=100, RPM=6000 + i * 40) for i in range(60)]
     res = analysis.limiter_events(rows, TUNE)
-    assert res["limit_rpm"] == 5700
-    assert res["events"] and res["events"][0]["rpm_max"] >= 5500
+    assert res["limit_rpm"] == 7600
+    assert res["events"] and res["events"][0]["rpm_max"] >= 7400
