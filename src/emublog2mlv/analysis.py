@@ -591,7 +591,7 @@ def _rpm_anomalies(rows, jump=800, back=300, saw_rpm=250, saw_n=4):
     return sorted(out, key=lambda e: e["t"])
 
 
-def _tooth_errors(rows, run, min_rpm, near=1, gap_s=1.0):
+def _tooth_errors(rows, run, min_rpm, near=1, gap_s=1.0, gap_skip_dt=0.5, gap_skip_s=1.5):
     """Lost / extra crank teeth show up as the cam edge landing on the "wrong"
     tooth: the crank tooth counter is off, so ``CamSyncTooth`` jumps far from
     its usual value (normal jitter is +-1 tooth).  Groups such samples
@@ -603,7 +603,17 @@ def _tooth_errors(rows, run, min_rpm, near=1, gap_s=1.0):
         cnt[int(r["CamSyncTooth"])] = cnt.get(int(r["CamSyncTooth"]), 0) + 1
     mode = max(cnt, key=cnt.get)
     normal = {t for t in cnt if abs(t - mode) <= near}
-    bad = [r for r in run if r["RPM"] > min_rpm and int(r["CamSyncTooth"]) not in normal]
+    # after a gap in the log the ECU logger fills the first ~1 s with linear
+    # ramps (RPM +200 per row, CamSyncTooth 1, 2, 4, 5 ...) - not real data
+    after_gap = set()
+    for i in range(1, len(rows)):
+        if rows[i]["Time"] - rows[i - 1]["Time"] > gap_skip_dt:
+            t0 = rows[i]["Time"]
+            j = i
+            while j < len(rows) and rows[j]["Time"] - t0 <= gap_skip_s:
+                after_gap.add(id(rows[j])); j += 1
+    bad = [r for r in run if r["RPM"] > min_rpm and id(r) not in after_gap
+           and int(r["CamSyncTooth"]) not in normal]
     events = []
     for r in bad:
         if events and r["Time"] - events[-1]["t_end"] <= gap_s:
