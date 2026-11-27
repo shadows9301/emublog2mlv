@@ -1,4 +1,5 @@
 """emublog2mlv — convert ECU Master EMU Black .emublog logs to MegaLogViewer HD."""
+from . import analysis, tune
 from .core import (
     CHANNELS,
     DERIVED,
@@ -9,7 +10,7 @@ from .core import (
     summarize,
 )
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __all__ = [
     "convert",
     "summarize",
@@ -18,5 +19,7 @@ __all__ = [
     "channel_units",
     "CHANNELS",
     "DERIVED",
+    "analysis",
+    "tune",
     "__version__",
 ]

@@ -1,0 +1,424 @@
+"""
+Tuning analysis on decoded EMU Black logs (standard library only).
+
+Everything here works on a decoded ``.emublog`` (or a ``.csv`` / ``.msl``
+written by this package) and returns plain dicts / lists so the results can be
+printed as JSON or handed to an AI through the MCP server.
+
+* :func:`lambda_table`   – measured vs target lambda per RPM x MAP cell, with
+  filters that drop samples which would lie (engine off, overrun fuel cut,
+  saturated sensor, cold engine, accel enrichment, rev limiter).
+* :func:`ve_corrections` – suggested VE per cell of the tune's ``veTable``.
+* :func:`knock_events`   – grouped knock events with ignition retard.
+* :func:`limiter_events` – full-throttle RPM plateaus that look like a rev
+  limiter (the wideband reads falsely lean there under spark cut).
+"""
+from __future__ import annotations
+
+import bisect
+import csv
+import math
+import os
+
+from . import core
+
+# EMU Black's default VE / ignition axes, used when no tune is supplied.
+DEFAULT_RPM_BINS = [750, 1158, 1566, 1974, 2382, 2789, 3197, 3605, 4013, 4421,
+                    4829, 5237, 5645, 6053, 6461, 6868, 7276, 7684, 8092, 8500]
+DEFAULT_MAP_BINS = [20, 30, 40, 50, 70, 90, 110, 130, 150, 170, 190, 210, 230,
+                    253, 272, 310]
+
+DEFAULT_FILTERS = {
+    "min_rpm": 600,         # engine running
+    "min_clt": 60,          # warm engine (warm-up enrichment distorts lambda)
+    "min_lambda": 0.5,      # sensor not warmed / invalid below this
+    "max_lambda": 1.85,     # LSU saturates ~1.89 on overrun cut
+    "min_pw": 0.05,         # InjectorsPW <= this => fuel cut
+    "exclude_accel": True,  # drop samples with AccelEnrichment > 0
+    "exclude_limiter": True,  # drop suspected rev-limiter plateaus
+    "lag_s": 0.1,           # wideband transport delay: lambda(t + lag) vs target(t)
+    "near_cut_s": 0.5,      # drop samples this close to an overrun fuel cut (transients)
+    "max_rpm": None,
+    "min_tps": None,
+}
+
+
+# --------------------------------------------------------------------------- io
+def load_rows(path):
+    """Return a list of row dicts (``Time`` + channels) from ``.emublog`` or a
+    ``.csv`` / ``.msl`` written by this package."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".csv", ".msl"):
+        sep = "," if ext == ".csv" else "\t"
+        with open(path, newline="") as f:
+            lines = f.read().splitlines()
+        if lines and lines[0].startswith('"MLVHD'):
+            lines = lines[1:]
+        names = lines[0].split(sep)
+        rows = []
+        for line in lines[2:]:                      # skip units row
+            if not line.strip():
+                continue
+            vals = line.split(sep)
+            rows.append({n: float(v) if v not in ("", None) else 0.0
+                         for n, v in zip(names, vals)})
+        return rows
+    rows = []
+    for t, rec in core.iter_rows(path):
+        rec = dict(rec)
+        rec["Time"] = t
+        rows.append(rec)
+    return rows
+
+
+def _rows(log):
+    return load_rows(log) if isinstance(log, str) else log
+
+
+# ---------------------------------------------------------------- helpers
+def _locate(axis, x):
+    """(index i, fraction f) so that x ~ axis[i]*(1-f) + axis[i+1]*f, clamped."""
+    if x <= axis[0]:
+        return 0, 0.0
+    if x >= axis[-1]:
+        return len(axis) - 2, 1.0
+    i = bisect.bisect_right(axis, x) - 1
+    return i, (x - axis[i]) / (axis[i + 1] - axis[i])
+
+
+def _nearest(axis, x):
+    i, f = _locate(axis, x)
+    return i + 1 if f >= 0.5 else i
+
+
+def _lagged_index(times, i, lag_s):
+    if lag_s <= 0:
+        return i
+    j = bisect.bisect_left(times, times[i] + lag_s, lo=i)
+    return min(j, len(times) - 1)
+
+
+def soft_limit_from_tune(tune_path):
+    """Lowest active soft/hard rev limit configured in an ``.emub`` (or None)."""
+    from . import tune as _tune
+    v = _tune.read_tune(tune_path)["variables"]
+    cands = [v.get("revLimit"), v.get("rpmLimit")]
+    if v.get("enableSoftRevLimiter"):
+        cands += [v.get("lowCLTSSoftRevLimiter"), v.get("highCLTSSoftRevLimiter")]
+    cands += [v.get("lowCLTSRevLimiter"), v.get("highCLTSRevLimiter")]
+    cands = [c for c in cands if isinstance(c, int) and c > 1000]
+    return min(cands) if cands else None
+
+
+def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.25, max_spread=400,
+                 limit_rpm=None, margin=200):
+    """True where a rev limiter is (probably) cutting.
+
+    With ``limit_rpm`` (e.g. from :func:`soft_limit_from_tune`): any sample with
+    TPS >= ``min_tps`` and RPM >= ``limit_rpm - margin``.  Without it: a
+    full-throttle RPM plateau — RPM stays within ``max_spread`` for +-``window_s``
+    while TPS >= ``min_tps``.  Samples are then padded by ``window_s`` on both
+    sides, because the wideband keeps reading lean for a moment afterwards.
+    """
+    n = len(rows)
+    times = [r["Time"] for r in rows]
+    hit = [False] * n
+    for i, r in enumerate(rows):
+        if r.get("TPS", 0) < min_tps:
+            continue
+        if limit_rpm is not None:
+            hit[i] = r["RPM"] >= limit_rpm - margin
+            continue
+        if r["RPM"] < min_rpm:
+            continue
+        a = bisect.bisect_left(times, times[i] - window_s)
+        b = bisect.bisect_right(times, times[i] + window_s)
+        seg = rows[a:b]
+        if len(seg) < 3:
+            continue
+        rpms = [s["RPM"] for s in seg]
+        if max(rpms) - min(rpms) <= max_spread and min(rpms) >= min_rpm:
+            hit[i] = True
+    return _pad(times, hit, window_s)
+
+
+def _pad(times, flags, pad_s):
+    """Extend True flags by ``pad_s`` seconds on both sides."""
+    out = list(flags)
+    n = len(flags)
+    for i, f in enumerate(flags):
+        if not f:
+            continue
+        a = bisect.bisect_left(times, times[i] - pad_s)
+        b = bisect.bisect_right(times, times[i] + pad_s)
+        for k in range(a, min(b, n)):
+            out[k] = True
+    return out
+
+
+def _valid(rows, f, limit_rpm=None):
+    """Yield (i, j) pairs: sample i passes the filters and j is its lagged lambda index."""
+    times = [r["Time"] for r in rows]
+    lim = limiter_mask(rows, limit_rpm=limit_rpm) if f["exclude_limiter"] else None
+    cut = [r.get("InjectorsPW", 1) <= f["min_pw"] and r["RPM"] >= f["min_rpm"] for r in rows]
+    near_cut = _pad(times, cut, f["near_cut_s"]) if f["near_cut_s"] else cut
+    stats = {"total": len(rows), "engine_off": 0, "cold": 0, "fuel_cut": 0,
+             "near_fuel_cut": 0, "lambda_invalid": 0, "accel": 0, "limiter": 0,
+             "rpm_tps_range": 0, "used": 0}
+    out = []
+    for i, r in enumerate(rows):
+        if r["RPM"] < f["min_rpm"]:
+            stats["engine_off"] += 1
+            continue
+        if f["min_clt"] is not None and r.get("CLT", 999) < f["min_clt"]:
+            stats["cold"] += 1
+            continue
+        if cut[i]:
+            stats["fuel_cut"] += 1
+            continue
+        if near_cut[i]:
+            stats["near_fuel_cut"] += 1
+            continue
+        if (f["max_rpm"] is not None and r["RPM"] > f["max_rpm"]) or \
+           (f["min_tps"] is not None and r.get("TPS", 0) < f["min_tps"]):
+            stats["rpm_tps_range"] += 1
+            continue
+        if f["exclude_accel"] and r.get("AccelEnrichment", 0) > 0:
+            stats["accel"] += 1
+            continue
+        if lim is not None and lim[i]:
+            stats["limiter"] += 1
+            continue
+        j = _lagged_index(times, i, f["lag_s"])
+        lam = rows[j]["Lambda"]
+        if not (f["min_lambda"] <= lam <= f["max_lambda"]) or r.get("LambdaTarget", 0) <= 0:
+            stats["lambda_invalid"] += 1
+            continue
+        out.append((i, j))
+    stats["used"] = len(out)
+    return out, stats
+
+
+def _filters(overrides):
+    f = dict(DEFAULT_FILTERS)
+    for k, v in (overrides or {}).items():
+        if k not in f:
+            raise KeyError(f"unknown filter {k!r}; known: {sorted(f)}")
+        f[k] = v
+    return f
+
+
+def _axes_from_tune(tune_path):
+    from . import tune as _tune
+    t = _tune.read_tune(tune_path)
+    ve = _tune.get_table(t, "veTable")
+    return t, ve, ve["rows_axis"]["values"], ve["cols_axis"]["values"]
+
+
+# ------------------------------------------------------------- lambda table
+def lambda_table(log, tune_path=None, rpm_bins=None, map_bins=None,
+                 min_samples=10, filters=None):
+    """Measured vs target lambda per RPM x MAP cell.
+
+    Each sample is spread over its 4 neighbouring cells with bilinear weights
+    (like MegaLogViewer's weighted histogram); ``hits`` counts samples whose
+    *nearest* cell is this one (like EMU Autotune's NUM SAMPLES).
+
+    Per cell: ``hits``, ``weight``, ``lambda``, ``target``, ``err_pct``
+    (measured/target - 1, %: + = lean, - = rich), ``afr_delta`` (AFRTarget -
+    AFR as in MLV: + = rich), ``std_err_pct`` and ``trusted`` (hits >=
+    ``min_samples``).
+    """
+    rows = _rows(log)
+    ve_tbl = None
+    limit_rpm = None
+    if tune_path:
+        from . import tune as _tune
+        _t, ve_tbl, rpm_bins, map_bins = _axes_from_tune(tune_path)
+        limit_rpm = soft_limit_from_tune(tune_path)
+    rpm_bins = list(rpm_bins or DEFAULT_RPM_BINS)
+    map_bins = list(map_bins or DEFAULT_MAP_BINS)
+    f = _filters(filters)
+    pairs, stats = _valid(rows, f, limit_rpm)
+
+    R, M = len(rpm_bins), len(map_bins)
+    acc = [[{"w": 0.0, "hits": 0, "lam": 0.0, "tgt": 0.0, "e": 0.0, "e2": 0.0,
+             "afr": 0.0, "ve": 0.0, "vt": 0.0} for _ in range(M)] for _ in range(R)]
+    for i, j in pairs:
+        r = rows[i]
+        lam, tgt = rows[j]["Lambda"], r["LambdaTarget"]
+        e = (lam / tgt - 1.0) * 100.0
+        afr = (tgt - lam) * 14.7
+        vt = _tune.interpolate(ve_tbl, r["RPM"], r["MAP"]) if ve_tbl else 0.0
+        ri, rf = _locate(rpm_bins, r["RPM"])
+        mi, mf = _locate(map_bins, r["MAP"])
+        for dr, wr in ((0, 1 - rf), (1, rf)):
+            for dm, wm in ((0, 1 - mf), (1, mf)):
+                w = wr * wm
+                if w <= 0:
+                    continue
+                c = acc[ri + dr][mi + dm]
+                c["w"] += w
+                c["lam"] += w * lam
+                c["tgt"] += w * tgt
+                c["e"] += w * e
+                c["e2"] += w * e * e
+                c["afr"] += w * afr
+                c["ve"] += w * r.get("VE", 0.0)
+                c["vt"] += w * vt
+        acc[_nearest(rpm_bins, r["RPM"])][_nearest(map_bins, r["MAP"])]["hits"] += 1
+
+    cells = []
+    for a in range(R):
+        for b in range(M):
+            c = acc[a][b]
+            if c["w"] <= 0:
+                continue
+            w = c["w"]
+            mean_e = c["e"] / w
+            var = max(c["e2"] / w - mean_e * mean_e, 0.0)
+            cells.append({
+                "rpm": rpm_bins[a], "map": map_bins[b], "row": a, "col": b,
+                "hits": c["hits"], "weight": round(w, 2),
+                "lambda": round(c["lam"] / w, 4), "target": round(c["tgt"] / w, 4),
+                "err_pct": round(mean_e, 2), "std_err_pct": round(math.sqrt(var), 2),
+                "afr_delta": round(c["afr"] / w, 3),
+                "logged_ve": round(c["ve"] / w, 2),
+                "trusted": c["hits"] >= min_samples,
+            })
+            if ve_tbl:
+                cells[-1]["logged_vs_tune_pct"] = round((c["ve"] / c["vt"] - 1) * 100, 2) if c["vt"] else None
+    return {"rpm_bins": rpm_bins, "map_bins": map_bins, "filters": f,
+            "limit_rpm": limit_rpm, "filter_stats": stats, "min_samples": min_samples, "cells": cells}
+
+
+def ve_corrections(log, tune_path, min_samples=20, max_change_pct=15.0,
+                   filters=None):
+    """Suggested ``veTable`` values from measured vs target lambda.
+
+    For speed-density fueling, fuel ~ VE, so ``VE_new = VE_logged x
+    (lambda_measured / lambda_target)``.  ``VE_logged`` is the VE the ECU was
+    actually using in the log.  It is compared sample-by-sample with the tune
+    file's interpolated VE; a difference above 2% means the tune was probably
+    changed after the log was recorded and the cell is flagged ``tune_mismatch`` (the suggestion is still based on what was
+    logged).  Changes are capped at +-``max_change_pct`` and only cells with
+    ``hits >= min_samples`` get a suggestion.
+    """
+    from . import tune as _tune
+    t, ve, rpm_bins, map_bins = _axes_from_tune(tune_path)
+    lt = lambda_table(log, tune_path=tune_path, min_samples=min_samples,
+                      filters=filters)
+    out = []
+    mismatches = 0
+    for c in lt["cells"]:
+        cur = ve["values"][c["row"]][c["col"]]
+        item = {k: c[k] for k in ("rpm", "map", "hits", "err_pct", "std_err_pct",
+                                  "logged_ve")}
+        item["table_ve"] = cur
+        d = c.get("logged_vs_tune_pct")
+        item["logged_vs_tune_pct"] = d
+        item["tune_mismatch"] = bool(d is not None and abs(d) > 2.0)
+        mismatches += item["tune_mismatch"]
+        if c["hits"] >= min_samples and c["logged_ve"] > 0:
+            factor = 1.0 + c["err_pct"] / 100.0
+            factor = min(max(factor, 1 - max_change_pct / 100), 1 + max_change_pct / 100)
+            item["suggested_ve"] = round(c["logged_ve"] * factor, 1)
+            item["change_pct"] = round((factor - 1) * 100, 2)
+        else:
+            item["suggested_ve"] = None
+            item["change_pct"] = None
+        out.append(item)
+    return {"tune_version": t["version"], "rpm_bins": rpm_bins, "map_bins": map_bins,
+            "min_samples": min_samples, "max_change_pct": max_change_pct,
+            "filter_stats": lt["filter_stats"],
+            "cells_with_suggestion": sum(1 for o in out if o["suggested_ve"] is not None),
+            "cells_tune_mismatch": mismatches, "cells": out}
+
+
+# ----------------------------------------------------------------- knock
+def _cylinders(mask, n_cyl=8):
+    return [b + 1 for b in range(n_cyl) if mask >> b & 1]
+
+
+def knock_events(log, gap_s=0.3, low_load_map=60):
+    """Group samples with ``KnockLevel > 0`` or ``KnockIgnEvent > 0`` into
+    events.  Per event: start/end time, RPM, MAP, TPS, lambda at peak, max
+    knock level, engine noise, ignition before the event, minimum ignition
+    during it (``retard_deg``), and ``cylinders`` decoded from the OR of
+    ``KnockIgnEvent`` *assuming it is a per-cylinder bitmask* (tentative).
+
+    ``likely_noise`` is set for cranking / idle / light load (MAP < ``low_load_map``)
+    where real detonation is unlikely and mechanical noise is the usual cause.
+    """
+    rows = _rows(log)
+    if rows and "KnockLevel" not in rows[0]:
+        raise ValueError("log has no KnockLevel channel (needs emublog2mlv >= 1.3.0)")
+    idx = [i for i, r in enumerate(rows)
+           if r.get("KnockLevel", 0) > 0 or r.get("KnockIgnEvent", 0) > 0]
+    groups = []
+    for i in idx:
+        if groups and rows[i]["Time"] - rows[groups[-1][-1]]["Time"] <= gap_s:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    events = []
+    for g in groups:
+        seg = [rows[i] for i in g]
+        peak = max(seg, key=lambda r: r.get("KnockLevel", 0))
+        before = rows[g[0] - 1] if g[0] > 0 else rows[g[0]]
+        # ignition minimum over the event and a short tail (retard shows up late)
+        tail_end = g[-1]
+        while tail_end + 1 < len(rows) and rows[tail_end + 1]["Time"] - rows[g[-1]]["Time"] <= 0.3:
+            tail_end += 1
+        ign_min = min(rows[k]["IgnitionAngle"] for k in range(g[0], tail_end + 1))
+        mask = 0
+        for r in seg:
+            mask |= int(r.get("KnockIgnEvent", 0))
+        events.append({
+            "t_start": round(seg[0]["Time"], 3), "t_end": round(seg[-1]["Time"], 3),
+            "samples": len(seg),
+            "rpm": round(peak["RPM"]), "map": round(peak["MAP"]),
+            "tps": round(peak.get("TPS", 0)), "lambda": peak.get("Lambda"),
+            "knock_level_max": round(peak.get("KnockLevel", 0), 3),
+            "engine_noise": round(peak.get("KnockEngineNoise", 0), 3),
+            "ign_before": before["IgnitionAngle"], "ign_min": ign_min,
+            "retard_deg": round(before["IgnitionAngle"] - ign_min, 1),
+            "ign_event_mask": mask, "cylinders": _cylinders(mask),
+            "likely_noise": peak["RPM"] < 600 or peak["MAP"] < low_load_map,
+        })
+    return {"events": events,
+            "real_candidates": sum(1 for e in events if not e["likely_noise"]),
+            "note": "cylinders assume KnockIgnEvent is a per-cylinder bitmask (tentative)"}
+
+
+# --------------------------------------------------------------- limiter
+def limiter_events(log, tune_path=None):
+    """Spans where a rev limiter is (probably) cutting — by the tune's limit if
+    ``tune_path`` is given, else by full-throttle RPM plateaus.  Lambda inside
+    them is unreliable (spark cut pushes unburnt air past the wideband)."""
+    rows = _rows(log)
+    limit = soft_limit_from_tune(tune_path) if tune_path else None
+    mask = limiter_mask(rows, limit_rpm=limit)
+    events, cur = [], None
+    for i, m in enumerate(mask):
+        if m and cur is None:
+            cur = [i, i]
+        elif m:
+            cur[1] = i
+        elif cur is not None:
+            events.append(cur)
+            cur = None
+    if cur is not None:
+        events.append(cur)
+    out = []
+    for a, b in events:
+        seg = rows[a:b + 1]
+        lam = [r["Lambda"] for r in seg]
+        out.append({
+            "t_start": round(rows[a]["Time"], 3), "t_end": round(rows[b]["Time"], 3),
+            "rpm_min": round(min(r["RPM"] for r in seg)),
+            "rpm_max": round(max(r["RPM"] for r in seg)),
+            "map_max": round(max(r["MAP"] for r in seg)),
+            "lambda_max": max(lam), "lambda_min": min(lam),
+        })
+    return {"limit_rpm": limit, "events": out}

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.0 — 2026-11-27
+
+- New `emublog2mlv.tune`: read EMU Black `.emub` tune files (XML) — firmware
+  version, limiter / fuel-cut / closed-loop settings, and `veTable`, `ignTable`,
+  `lambdaTable` with their axes. `ignTable` (sbyte / 2) is verified against the
+  logged `IgnFromTable` (median error 0.25 deg on a fw 2.176 log); the
+  `lambdaTable` axis pairing is tentative.
+- New `emublog2mlv.analysis`:
+  - `lambda_table()` — measured vs target lambda per RPM x MAP cell with filters
+    for engine off, cold engine, overrun fuel cut (and +-0.5 s around it), a
+    saturated wideband, accel enrichment, rev limiter, plus a wideband lag.
+  - `ve_corrections()` — suggested `veTable` values (VE_logged x λ/λtarget,
+    capped), flagging cells where the tune file differs from the VE in the log.
+  - `knock_events()` — grouped knock events with ignition retard and cylinders.
+  - `limiter_events()` — suspected rev-limiter spans (tune limit or RPM plateau).
+- MCP server: new tools `read_tune`, `lambda_by_cell`, `suggest_ve`,
+  `find_knock`, `find_limiter`.
+- Pin the optional MCP dependency to `mcp>=1.2.0,<2`: mcp 2.x renamed
+  `FastMCP`, so `emublog2mlv-mcp` failed to start on a fresh install.
+
 ## 1.3.0 — 2026-11-27
 
 - Add knock channels `KnockLevel` (u16 @ 56), `KnockEngineNoise` (u16 @ 50),

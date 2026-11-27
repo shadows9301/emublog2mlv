@@ -72,8 +72,30 @@ Tools exposed:
 | `convert_emublog(input_path, output_format="msl", output_path=None)` | Convert a log; returns stats |
 | `emublog_summary(input_path)` | Per-channel min/max/mean/first/last (no file written) |
 | `list_channels()` | The decoded channel map (offsets/scales) |
+| `read_tune(tune_path, tables=None)` | VE / ignition / lambda tables + limiter settings from an `.emub` |
+| `lambda_by_cell(log_path, tune_path=None, ...)` | Measured vs target lambda per RPM x MAP cell, filtered |
+| `suggest_ve(log_path, tune_path, ...)` | Suggested `veTable` values from the log |
+| `find_knock(log_path)` | Knock events with ignition retard and cylinders |
+| `find_limiter(log_path, tune_path=None)` | Suspected rev-limiter spans (lambda there is unreliable) |
 
 Then just ask: *"Convert C:\logs\drive.emublog and tell me where lambda goes lean."*
+
+### 4. Tuning analysis (library)
+
+```python
+from emublog2mlv import analysis
+
+cells = analysis.lambda_table("drive.emublog", tune_path="tune.emub")
+ve    = analysis.ve_corrections("drive.emublog", "tune.emub", min_samples=20)
+knock = analysis.knock_events("drive.emublog")
+lim   = analysis.limiter_events("drive.emublog", "tune.emub")
+```
+
+`lambda_table` drops samples that would mislead: engine off, CLT < 60 °C,
+overrun fuel cut and ±0.5 s around it, wideband outside 0.5–1.85, accel
+enrichment, and rev-limiter spans; lambda is read 0.1 s later than the target
+to cover the wideband lag. Every threshold can be overridden via `filters=`.
+`filter_stats` reports how many samples each filter removed.
 
 ---
 
