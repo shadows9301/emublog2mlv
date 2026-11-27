@@ -78,6 +78,8 @@ Tools exposed:
 | `find_knock(log_path)` | Knock events with ignition retard (vs table), CEL and cylinders |
 | `find_cel(log_path)` | Check-engine spans with decoded bits |
 | `check_trigger(log_path)` | Sync losses, cam-edge tooth per RPM band, RPM spikes / saw-tooth |
+| `check_warmup(log_path, clt_step=5)` | Idle per CLT band: RPM vs target, lambda vs target, warm-up enrichment, idle ignition correction |
+| `find_starts(log_path)` | Each start: cranking time, sync, afterstart, wideband ready, stall / key-off |
 | `find_limiter(log_path, tune_path=None)` | Rev-limiter spans: tune limits per sample (main + enabled CLT/oil-temp protections) + RPM-plateau fallback (lambda there is unreliable) |
 
 Then just ask: *"Convert C:\logs\drive.emublog and tell me where lambda goes lean."*
@@ -93,11 +95,13 @@ knock = analysis.knock_events("drive.emublog")
 lim   = analysis.limiter_events("drive.emublog", "tune.emub")
 trig  = analysis.trigger_check("drive.emublog")
 cel   = analysis.cel_events("drive.emublog")
+warm  = analysis.warmup_idle("idle.emublog")
+st    = analysis.starts("idle.emublog")
 ```
 
 `lambda_table` drops samples that would mislead: engine off, CLT < 60 °C,
 overrun fuel cut and ±0.5 s around it, wideband outside 0.5–1.85, accel
-enrichment, and rev-limiter spans; lambda is read 0.1 s later than the target
+enrichment, rev-limiter spans and the wideband warm-up (lambda frozen at 1.008); lambda is read 0.1 s later than the target
 to cover the wideband lag. Every threshold can be overridden via `filters=`.
 `filter_stats` reports how many samples each filter removed.
 

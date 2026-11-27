@@ -40,7 +40,33 @@ DEFAULT_FILTERS = {
     "near_cut_s": 0.5,      # drop samples this close to an overrun fuel cut (transients)
     "max_rpm": None,
     "min_tps": None,
+    "exclude_wb_not_ready": True,  # wideband warming up: ECU logs a frozen 1.008
 }
+
+# While the wideband heater warms up (~25-40 s after every start on the sample
+# car) the ECU logs lambda frozen at raw 129/128 = 1.0078.
+WB_NOT_READY = 129 / 128
+
+
+def wideband_not_ready(rows, min_s=1.0, tol=0.0015):
+    """True where lambda sits frozen at the "not ready" value (1.008) for at
+    least ``min_s`` seconds - the wideband is still heating up (or absent)."""
+    n = len(rows)
+    flag = [abs(r.get("Lambda", 0) - WB_NOT_READY) < tol for r in rows]
+    out = [False] * n
+    i = 0
+    while i < n:
+        if not flag[i]:
+            i += 1
+            continue
+        k = i
+        while k + 1 < n and flag[k + 1]:
+            k += 1
+        if rows[k]["Time"] - rows[i]["Time"] >= min_s:
+            for m in range(i, k + 1):
+                out[m] = True
+        i = k + 1
+    return out
 
 
 # --------------------------------------------------------------------------- io
@@ -223,7 +249,8 @@ def _valid(rows, f, limit_rpm=None):
     lim = limiter_mask(rows, limit_rpm=limit_rpm) if f["exclude_limiter"] else None
     cut = [r.get("InjectorsPW", 1) <= f["min_pw"] and r["RPM"] >= f["min_rpm"] for r in rows]
     near_cut = _pad(times, cut, f["near_cut_s"]) if f["near_cut_s"] else cut
-    stats = {"total": len(rows), "engine_off": 0, "cold": 0, "fuel_cut": 0,
+    wb_nr = wideband_not_ready(rows) if f.get("exclude_wb_not_ready", True) else None
+    stats = {"total": len(rows), "engine_off": 0, "wb_not_ready": 0, "cold": 0, "fuel_cut": 0,
              "near_fuel_cut": 0, "lambda_invalid": 0, "accel": 0, "limiter": 0,
              "rpm_tps_range": 0, "used": 0}
     out = []
@@ -251,6 +278,9 @@ def _valid(rows, f, limit_rpm=None):
             stats["limiter"] += 1
             continue
         j = _lagged_index(times, i, f["lag_s"])
+        if wb_nr is not None and (wb_nr[i] or wb_nr[j]):
+            stats["wb_not_ready"] += 1
+            continue
         lam = rows[j]["Lambda"]
         if not (f["min_lambda"] <= lam <= f["max_lambda"]) or r.get("LambdaTarget", 0) <= 0:
             stats["lambda_invalid"] += 1
@@ -594,6 +624,113 @@ def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000)):
     else:
         res["verdict"] = "no sync channels in this log: only RPM anomalies checked"
     return res
+
+
+# ------------------------------------------------------------ warm-up / idle
+def _median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return None if not n else (xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2)
+
+
+def warmup_idle(log, clt_step=5, max_tps=2.0, min_samples=20, lag_s=0.1):
+    """Idle behaviour per coolant-temperature band (TPS <= ``max_tps``).
+
+    Per band (medians): RPM vs ``IdleTarget``, lambda vs target (wideband
+    warm-up and overrun cut removed), ``WarmupEnrich`` / ``AfterstartEnrich``,
+    ignition vs ``IgnFromTable`` (``idle_ign_corr`` < 0 = idle control pulling
+    timing, i.e. too much idle air), and ``warmup_suggest`` =
+    WarmupEnrich x lambda / target - what the warm-up enrichment would be for
+    the target lambda *if* everything else stayed the same (a hint, not a
+    value to paste: afterstart, IAT correction and idle control interact).
+    """
+    rows = _rows(log)
+    times = [r["Time"] for r in rows]
+    wb = wideband_not_ready(rows)
+    bands = {}
+    for i, r in enumerate(rows):
+        if r["RPM"] < 300 or r.get("TPS", 0) > max_tps or r.get("InjectorsPW", 1) <= 0.05:
+            continue
+        b = int(r["CLT"] // clt_step) * clt_step
+        d = bands.setdefault(b, {"rpm": [], "tgt_rpm": [], "lam": [], "lam_t": [],
+                                  "warm": [], "aft": [], "ign": [], "ign_tbl": [], "map": []})
+        d["rpm"].append(r["RPM"]); d["tgt_rpm"].append(r.get("IdleTarget", 0))
+        d["warm"].append(r.get("WarmupEnrich", 100)); d["aft"].append(r.get("AfterstartEnrich", 100))
+        d["ign"].append(r["IgnitionAngle"]); d["ign_tbl"].append(r.get("IgnFromTable", r["IgnitionAngle"]))
+        d["map"].append(r["MAP"])
+        j = _lagged_index(times, i, lag_s)
+        if not (wb[i] or wb[j]) and 0.5 <= rows[j]["Lambda"] <= 1.85:
+            d["lam"].append(rows[j]["Lambda"]); d["lam_t"].append(r.get("LambdaTarget", 0))
+    out = []
+    for b in sorted(bands):
+        d = bands[b]
+        if len(d["rpm"]) < min_samples:
+            continue
+        lam, lt = _median(d["lam"]), _median(d["lam_t"])
+        warm = _median(d["warm"])
+        e = {"clt_from": b, "clt_to": b + clt_step, "samples": len(d["rpm"]),
+             "rpm": round(_median(d["rpm"])), "idle_target": round(_median(d["tgt_rpm"])),
+             "map": round(_median(d["map"])),
+             "ign": _median(d["ign"]), "ign_table": _median(d["ign_tbl"]),
+             "idle_ign_corr": round(_median(d["ign"]) - _median(d["ign_tbl"]), 1),
+             "warmup_enrich": warm, "afterstart_enrich": _median(d["aft"]),
+             "lambda_samples": len(d["lam"])}
+        if len(d["lam"]) >= min_samples and lt:
+            e.update({"lambda": round(lam, 3), "target": round(lt, 3),
+                      "err_pct": round((lam / lt - 1) * 100, 1),
+                      "warmup_suggest": round(warm * lam / lt) if warm > 100 else None})
+        out.append(e)
+    return {"bands": out,
+            "note": "err_pct < 0 = richer than target; idle_ign_corr < 0 = idle "
+                    "ignition control retarding to hold RPM (too much idle air)"}
+
+
+def starts(log, stall_window_s=2.0):
+    """Every engine start: cranking time (ECUState 2), time to full sync,
+    afterstart phase, when the wideband became ready, and how the run ended.
+
+    ``end`` is ``"failed_start"`` (cranked, never ran), ``"stall?"`` (RPM was
+    falling for ``stall_window_s`` before it stopped - key-off cuts fuel and
+    RPM drops from a steady value) or ``"key_off?"``.
+    """
+    rows = _rows(log)
+    if rows and "ECUState" not in rows[0]:
+        raise ValueError("log has no ECUState channel (needs emublog2mlv >= 1.5.0)")
+    wb = wideband_not_ready(rows)
+    out, i, n = [], 0, len(rows)
+    while i < n:
+        if int(rows[i]["ECUState"]) != 2 or (i and int(rows[i - 1]["ECUState"]) == 2):
+            i += 1
+            continue
+        s = i
+        k = s
+        while k + 1 < n and int(rows[k + 1]["ECUState"]) != 1:
+            k += 1
+        seg = rows[s:k + 1]
+        t0 = rows[s]["Time"]
+        first = lambda cond: next((round(r["Time"] - t0, 2) for r in seg if cond(r)), None)
+        t_run = first(lambda r: int(r["ECUState"]) >= 3)
+        e = {"t": round(t0, 2), "clt": rows[s].get("CLT"), "iat": rows[s].get("IAT"),
+             "battery_min_v": round(min(r.get("BatteryVoltage", 0) for r in seg), 2),
+             "crank_s": t_run, "full_sync_s": first(lambda r: int(r["TriggerSyncStatus"]) == 2),
+             "afterstart_end_s": first(lambda r: int(r["ECUState"]) == 4),
+             "wideband_ready_s": next((round(rows[m]["Time"] - t0, 1) for m in range(s, k + 1)
+                                       if rows[m]["RPM"] > 300 and not wb[m]), None),
+             "run_s": round(rows[k]["Time"] - t0, 1),
+             "peak_rpm": round(max(r["RPM"] for r in seg))}
+        if t_run is None:
+            e["end"] = "failed_start"
+        else:
+            running = [r for r in seg if r["RPM"] > 300]
+            last = running[-1] if running else seg[-1]
+            win = [r for r in running if last["Time"] - stall_window_s <= r["Time"]]
+            falling = (len(win) >= 5 and win[0]["RPM"] - last["RPM"] > 300
+                       and all(b["RPM"] <= a["RPM"] + 60 for a, b in zip(win, win[1:])))
+            e["end"] = "stall?" if falling else "key_off?"
+            e["rpm_before_end"] = round(win[0]["RPM"]) if win else None
+        out.append(e)
+        i = k + 1
+    return {"starts": out}
 
 
 # --------------------------------------------------------------- limiter

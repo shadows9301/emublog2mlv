@@ -197,6 +197,27 @@ def check_trigger(log_path: str) -> dict:
 
 
 @mcp.tool()
+def check_warmup(log_path: str, clt_step: int = 5) -> dict:
+    """Idle per coolant-temperature band: RPM vs IdleTarget, lambda vs target
+    (wideband warm-up removed), warm-up / afterstart enrichment, idle ignition
+    correction (negative = idle control pulling timing = too much idle air) and
+    a hint for the warm-up enrichment that would hit the target lambda.
+    """
+    _require_file(log_path)
+    return analysis.warmup_idle(log_path, clt_step=clt_step)
+
+
+@mcp.tool()
+def find_starts(log_path: str) -> dict:
+    """Every engine start: cranking time, time to full sync, afterstart length,
+    when the wideband became ready, and whether the run ended in a stall, a
+    key-off or a failed start.
+    """
+    _require_file(log_path)
+    return analysis.starts(log_path)
+
+
+@mcp.tool()
 def find_limiter(log_path: str, tune_path: Optional[str] = None) -> dict:
     """Spans where a rev limiter is probably cutting (from the tune's limit if
     ``tune_path`` is given, else full-throttle RPM plateaus). Lambda there reads

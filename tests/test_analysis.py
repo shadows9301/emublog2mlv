@@ -156,3 +156,39 @@ def test_trigger_check_rpm_anomalies():
     kinds = [a["kind"] for a in analysis.trigger_check(rows)["rpm_anomalies"]]
     assert "spike" in kinds and "saw_tooth" in kinds
     assert analysis.trigger_check(rows)["has_sync_channels"] is False
+
+
+def test_wideband_not_ready_filtered():
+    rows = [_row(i * 0.04, Lambda=129 / 128) for i in range(50)]
+    rows += [_row(2 + i * 0.04, Lambda=0.95) for i in range(50)]
+    nr = analysis.wideband_not_ready(rows)
+    assert all(nr[:50]) and not any(nr[50:])
+    # a single 1.008 reading while running is a real value
+    rows[70]["Lambda"] = 129 / 128
+    assert not analysis.wideband_not_ready(rows)[70]
+
+
+def test_warmup_idle_bands():
+    rows = [_row(i * 0.04, TPS=0, RPM=1300, CLT=20 + i // 100, WarmupEnrich=126,
+                 AfterstartEnrich=100, IdleTarget=1100, Lambda=0.75, LambdaTarget=0.97,
+                 IgnFromTable=18.0, IgnitionAngle=18.0) for i in range(300)]
+    b = analysis.warmup_idle(rows)["bands"][0]
+    assert b["clt_from"] == 20 and b["err_pct"] == pytest.approx(-22.7, abs=0.1)
+    assert b["warmup_suggest"] == round(126 * 0.75 / 0.97)
+
+
+def _srow(t, rpm, state, sync=2):
+    return _row(t, RPM=rpm, ECUState=state, TriggerSyncStatus=sync, TPS=0)
+
+
+def test_starts_stall_and_key_off():
+    rows = [_srow(0, 0, 1, 0)] + [_srow(0.04 + i * 0.04, 170, 2) for i in range(25)]
+    rows += [_srow(1.1 + i * 0.04, 1700 - i * 15, 3) for i in range(100)]  # dies
+    rows += [_srow(5.2, 0, 1, 0), _srow(6.0, 0, 1, 0)]
+    rows += [_srow(6.04 + i * 0.04, 170, 2) for i in range(25)]
+    rows += [_srow(7.1 + i * 0.04, 1100, 4) for i in range(100)]          # steady
+    rows += [_srow(11.2, 0, 1, 0)]
+    rows += [_srow(12 + i * 0.04, 170, 2) for i in range(10)] + [_srow(12.5, 0, 1, 0)]
+    st = analysis.starts(rows)["starts"]
+    assert [s["end"] for s in st] == ["stall?", "key_off?", "failed_start"]
+    assert st[0]["crank_s"] == pytest.approx(1.06, abs=0.05)

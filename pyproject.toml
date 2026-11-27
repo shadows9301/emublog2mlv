@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "emublog2mlv"
-version = "1.5.0"
+version = "1.6.0"
 description = "Convert ECU Master EMU Black .emublog binary logs to MegaLogViewer HD (.msl / .csv)"
 readme = "README.md"
 requires-python = ">=3.10"

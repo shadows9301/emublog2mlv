@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.0 — 2026-11-27
+
+- Wideband warm-up filter: for ~25-40 s after every start the ECU logs lambda
+  frozen at 1.008 (raw 129/128). `wideband_not_ready()` flags runs of that value
+  lasting >= 1 s; `lambda_table` / `ve_corrections` drop them
+  (`filter_stats["wb_not_ready"]`, filter `exclude_wb_not_ready`).
+- `analysis.warmup_idle()` — idle per CLT band: RPM vs IdleTarget, lambda vs
+  target, warm-up / afterstart enrichment, idle ignition correction, and a
+  warm-up enrichment hint.
+- `analysis.starts()` — per start: cranking time, time to full sync, afterstart
+  length, wideband-ready time, end = stall? / key_off? / failed_start.
+- MCP: new tools `check_warmup`, `find_starts`.
+
 ## 1.5.0 — 2026-11-27
 
 - 7 new channels, each matched to a fw 2.176 EMU CSV export on all 34554 rows:
