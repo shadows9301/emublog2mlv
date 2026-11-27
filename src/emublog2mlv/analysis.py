@@ -117,15 +117,67 @@ def soft_limit_from_tune(tune_path):
     return min(cands) if cands else None
 
 
+def rev_limits_from_tune(tune_path):
+    """All rev limits configured in an ``.emub``, with the conditions they apply under.
+
+    Returns ``{"main": rpm|None, "protections": [...]}`` where each protection is
+    ``{"name", "channel", "op", "threshold", "soft", "hard"}`` and is listed only
+    if enabled in the tune.  ``op`` is ``">"`` (high-temp protection) or ``"<"``
+    (low-temp protection); the protection limit applies only to samples whose
+    ``channel`` satisfies ``channel op threshold``.
+    """
+    from . import tune as _tune
+    v = _tune.read_tune(tune_path)["variables"]
+    prots = []
+    spec = [("highCLT", "CLT", ">", "enableHighCLTProtection", "highCLTSValue",
+             "highCLTSSoftRevLimiter", "highCLTSRevLimiter"),
+            ("lowCLT", "CLT", "<", "enableLowCLTProtection", "lowCLTSValue",
+             "lowCLTSSoftRevLimiter", "lowCLTSRevLimiter"),
+            ("highOilTemp", "OilTemp", ">", "enableHighOilTempProtection",
+             "highOilTempValue", "highOilTempSoftRevLimiter", "highOilTempRevLimiter"),
+            ("lowOilTemp", "OilTemp", "<", "enableLowOilTempProtection",
+             "lowOilTempValue", "lowOilTempSoftRevLimiter", "lowOilTempRevLimiter")]
+    for name, ch, op, en, thr, soft, hard in spec:
+        if v.get(en) and isinstance(v.get(thr), (int, float)):
+            prots.append({"name": name, "channel": ch, "op": op, "threshold": v[thr],
+                          "soft": v.get(soft), "hard": v.get(hard)})
+    return {"main": soft_limit_from_tune(tune_path), "protections": prots}
+
+
+def _sample_limit(r, limits):
+    """Effective rev limit for one sample (or None)."""
+    if limits is None:
+        return None
+    if isinstance(limits, (int, float)):
+        return limits
+    cands = [limits.get("main")]
+    for p in limits.get("protections", ()):
+        x = r.get(p["channel"])
+        if x is None:
+            continue
+        if (p["op"] == ">" and x > p["threshold"]) or (p["op"] == "<" and x < p["threshold"]):
+            cands += [p["soft"], p["hard"]]
+    cands = [c for c in cands if isinstance(c, (int, float)) and c > 1000]
+    return min(cands) if cands else None
+
+
 def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.25, max_spread=400,
-                 limit_rpm=None, margin=200):
+                 limit_rpm=None, margin=200, plateau=True):
     """True where a rev limiter is (probably) cutting.
 
-    With ``limit_rpm`` (e.g. from :func:`soft_limit_from_tune`): any sample with
-    TPS >= ``min_tps`` and RPM >= ``limit_rpm - margin``.  Without it: a
-    full-throttle RPM plateau — RPM stays within ``max_spread`` for +-``window_s``
-    while TPS >= ``min_tps``.  Samples are then padded by ``window_s`` on both
-    sides, because the wideband keeps reading lean for a moment afterwards.
+    Two detectors, OR-ed together:
+
+    * tune limit — ``limit_rpm`` is a number or the dict from
+      :func:`rev_limits_from_tune`; the effective limit is computed per sample
+      (temperature protections apply only when their condition is met).  Hit if
+      TPS >= ``min_tps`` and RPM >= limit - ``margin``.
+    * RPM plateau (``plateau=True``) — RPM stays within ``max_spread`` for
+      +-``window_s`` at TPS >= ``min_tps`` and RPM >= ``min_rpm``.  Catches
+      limits the tune can't tell us about (launch control, flat shift, a log
+      without its tune, a different car).
+
+    Samples are padded by ``window_s`` on both sides, because the wideband
+    keeps reading lean for a moment afterwards.
     """
     n = len(rows)
     times = [r["Time"] for r in rows]
@@ -133,16 +185,18 @@ def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.25, max_spread=400,
     for i, r in enumerate(rows):
         if r.get("TPS", 0) < min_tps:
             continue
-        if limit_rpm is not None:
-            hit[i] = r["RPM"] >= limit_rpm - margin
+        lim = _sample_limit(r, limit_rpm)
+        if lim is not None and r["RPM"] >= lim - margin:
+            hit[i] = True
             continue
-        if r["RPM"] < min_rpm:
+        if not plateau or r["RPM"] < min_rpm:
             continue
         a = bisect.bisect_left(times, times[i] - window_s)
         b = bisect.bisect_right(times, times[i] + window_s)
         seg = rows[a:b]
-        if len(seg) < 3:
-            continue
+        if len(seg) < 3 or seg[0]["Time"] > times[i] - 0.8 * window_s \
+                or seg[-1]["Time"] < times[i] + 0.8 * window_s:
+            continue  # need the full window (no edge / gap artefacts)
         rpms = [s["RPM"] for s in seg]
         if max(rpms) - min(rpms) <= max_spread and min(rpms) >= min_rpm:
             hit[i] = True
@@ -242,7 +296,7 @@ def lambda_table(log, tune_path=None, rpm_bins=None, map_bins=None,
     if tune_path:
         from . import tune as _tune
         _t, ve_tbl, rpm_bins, map_bins = _axes_from_tune(tune_path)
-        limit_rpm = soft_limit_from_tune(tune_path)
+        limit_rpm = rev_limits_from_tune(tune_path)
     rpm_bins = list(rpm_bins or DEFAULT_RPM_BINS)
     map_bins = list(map_bins or DEFAULT_MAP_BINS)
     f = _filters(filters)
@@ -400,11 +454,13 @@ def knock_events(log, gap_s=0.3, low_load_map=60):
 
 # --------------------------------------------------------------- limiter
 def limiter_events(log, tune_path=None):
-    """Spans where a rev limiter is (probably) cutting — by the tune's limit if
-    ``tune_path`` is given, else by full-throttle RPM plateaus.  Lambda inside
+    """Spans where a rev limiter is (probably) cutting — by the tune's limits
+    (main + enabled temperature protections, evaluated per sample) if
+    ``tune_path`` is given, plus full-throttle RPM plateaus (launch control,
+    flat shift, unknown limits).  ``detector`` says which one fired.  Lambda inside
     them is unreliable (spark cut pushes unburnt air past the wideband)."""
     rows = _rows(log)
-    limit = soft_limit_from_tune(tune_path) if tune_path else None
+    limit = rev_limits_from_tune(tune_path) if tune_path else None
     mask = limiter_mask(rows, limit_rpm=limit)
     events, cur = [], None
     for i, m in enumerate(mask):
@@ -421,11 +477,24 @@ def limiter_events(log, tune_path=None):
     for a, b in events:
         seg = rows[a:b + 1]
         lam = [r["Lambda"] for r in seg]
+        top = max(seg, key=lambda r: r["RPM"])
+        eff = _sample_limit(top, limit)
         out.append({
             "t_start": round(rows[a]["Time"], 3), "t_end": round(rows[b]["Time"], 3),
+            "detector": "tune_limit" if eff is not None and top["RPM"] >= eff - 200 else "rpm_plateau",
+            "limit_rpm": eff,
+            "clt_at_peak": top.get("CLT"),
             "rpm_min": round(min(r["RPM"] for r in seg)),
             "rpm_max": round(max(r["RPM"] for r in seg)),
             "map_max": round(max(r["MAP"] for r in seg)),
             "lambda_max": max(lam), "lambda_min": min(lam),
         })
-    return {"limit_rpm": limit, "events": out}
+    confirmed = [e for e in out if e["detector"] == "tune_limit"]
+    other = [e for e in out if e["detector"] != "tune_limit"]
+    if limit is None:  # no tune: plateaus are the only evidence
+        return {"limit_rpm": None, "events": other, "unconfirmed": [],
+                "note": "no tune given: events are full-throttle RPM plateaus (suspected limiter)"}
+    return {"limit_rpm": limit, "events": confirmed, "unconfirmed": other,
+            "note": "events = RPM reached the tune's effective limit; unconfirmed = "
+                    "full-throttle RPM plateaus below it (launch control, flat shift, "
+                    "clutch slip / wheelspin) - excluded from VE analysis anyway"}

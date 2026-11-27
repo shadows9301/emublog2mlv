@@ -87,5 +87,30 @@ def test_knock_events_grouping_and_retard():
 def test_limiter_events_by_tune_limit():
     rows = [_row(i * 0.04, TPS=100, RPM=6000 + i * 40) for i in range(60)]
     res = analysis.limiter_events(rows, TUNE)
-    assert res["limit_rpm"] == 7600
+    assert res["limit_rpm"]["main"] == 7600
+    assert res["events"][0]["detector"] == "tune_limit"
     assert res["events"] and res["events"][0]["rpm_max"] >= 7400
+
+
+def test_rev_limits_protection_applies_only_when_hot():
+    lim = analysis.rev_limits_from_tune(TUNE)
+    assert lim["main"] == 7600
+    assert [p["name"] for p in lim["protections"]] == ["highCLT"]
+    assert analysis._sample_limit({"CLT": 90}, lim) == 7600
+    assert analysis._sample_limit({"CLT": 110}, lim) == 5700
+
+
+def test_limiter_hot_engine_uses_protection_limit():
+    hot = [_row(i * 0.04, TPS=100, CLT=110, RPM=5000 + i * 20) for i in range(60)]
+    res = analysis.limiter_events(hot, TUNE)
+    assert res["events"] and res["events"][0]["limit_rpm"] == 5700
+    cold = [dict(r, CLT=90) for r in hot]
+    res = analysis.limiter_events(cold, TUNE)
+    assert res["events"] == []
+
+
+def test_limiter_plateau_without_tune():
+    rows = [_row(i * 0.04, TPS=100, RPM=4000 + i * 50) for i in range(30)]
+    rows += [_row(1.2 + i * 0.04, TPS=100, RPM=5300 + (i % 3) * 60) for i in range(30)]
+    res = analysis.limiter_events(rows)
+    assert res["events"] and res["events"][0]["detector"] == "rpm_plateau"

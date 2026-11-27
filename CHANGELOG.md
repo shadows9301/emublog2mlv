@@ -14,7 +14,11 @@
   - `ve_corrections()` — suggested `veTable` values (VE_logged x λ/λtarget,
     capped), flagging cells where the tune file differs from the VE in the log.
   - `knock_events()` — grouped knock events with ignition retard and cylinders.
-  - `limiter_events()` — suspected rev-limiter spans (tune limit or RPM plateau).
+  - `limiter_events()` — rev-limiter spans. Limits come from each tune: main
+    soft/hard limit plus enabled CLT / oil-temp protection limits, applied per
+    sample only when that temperature condition is met. Full-throttle RPM
+    plateaus (launch control, flat shift, unknown limits) are reported as
+    `unconfirmed`, or as the events themselves when no tune is given.
 - MCP server: new tools `read_tune`, `lambda_by_cell`, `suggest_ve`,
   `find_knock`, `find_limiter`.
 - Pin the optional MCP dependency to `mcp>=1.2.0,<2`: mcp 2.x renamed

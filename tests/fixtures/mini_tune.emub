@@ -4,6 +4,10 @@
     <symbol name="rpmLimit" value="7700" storage="word" type="value"/>
     <symbol name="revLimit" value="7600" storage="word" type="value"/>
     <symbol name="enableSoftRevLimiter" value="1" storage="ubyte" type="bool"/>
+    <symbol name="enableHighCLTProtection" value="1" storage="ubyte" type="bool"/>
+    <symbol name="enableLowCLTProtection" value="0" storage="ubyte" type="bool"/>
+    <symbol name="highCLTSValue" value="105" storage="word" type="value"/>
+    <symbol name="lowCLTSValue" value="30" storage="word" type="value"/>
     <symbol name="lowCLTSSoftRevLimiter" value="5700" storage="word" type="value"/>
     <symbol name="highCLTSSoftRevLimiter" value="5700" storage="word" type="value"/>
     <symbol name="lowCLTSRevLimiter" value="6000" storage="word" type="value"/>
