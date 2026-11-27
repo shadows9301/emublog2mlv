@@ -16,7 +16,7 @@ NOTE: EMU Black **V3** writes a different ``.emublog3`` layout — not handled h
 The channel map was verified by Pearson-correlating every byte offset against
 row-aligned CSV exports of the same drive, then disambiguating overlapping
 clusters by decoding raw bytes against the CSV truth.  Channels that stay flat
-in a gentle cruise log (knock level, boost duty/target/correction, EGT, gear,
+in a gentle cruise log (boost duty/target/correction, EGT, gear,
 vehicle speed, AFR2, BARO, engine power/torque, dwell, warmup) are not mapped
 yet — add them to ``CHANNELS`` once a dynamic "Rosetta" drive is available to
 correlate them.
@@ -76,6 +76,11 @@ CHANNELS = [
     ("BoostDCFromTable",  "%",       83, "u8",   1.0,       None),  # open-loop base duty from table
     ("IdleTarget",        "rpm",     23, "u16",  1.0,       None),  # phantom: stock ECU runs idle on this car
     ("FCustomCorrActive", "bool",   214, "flag", None,      11),    # bit 11 (0x800)
+    # added 2026-11-27 from a fw 2.176 drive with knock events (r=1.0 vs EMU CSV,
+    # max error 0.0007 V = rounding); same bytes read sane on the 2.169 sample.
+    ("KnockLevel",        "V",       56, "u16",  5.0 / 65280, None), # knock level (0 when no knock)
+    ("KnockEngineNoise",  "V",       50, "u16",  5.0 / 65280, None), # background noise estimate
+    ("KnockIgnEvent",     "",       175, "u8",   1.0,       None),  # raw; values look like a per-cylinder bitmask (tentative)
 ]
 
 # Derived columns appended after decode: (name, unit, fn(record) -> value).

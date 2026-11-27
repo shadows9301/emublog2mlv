@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 — 2026-11-27
+
+- Add knock channels `KnockLevel` (u16 @ 56), `KnockEngineNoise` (u16 @ 50),
+  both V = raw × 5/65280, and `KnockIgnEvent` (u8 @ 175, raw — looks like a
+  per-cylinder bitmask, tentative). Mapped from a fw 2.176 drive with real knock
+  events: r = 1.0 and max error 0.0007 V vs the EMU Client CSV export. The same
+  bytes decode sanely on the 2.169 sample (noise ≈ 1.88 V, level 0 in cruise).
+
 ## 1.2.1 — 2026-11-27
 
 - Fix `Lambda` (and the derived `AFR`) on EMU Black firmware **2.176**: lambda is

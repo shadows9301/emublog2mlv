@@ -124,3 +124,13 @@ def test_lambda_is_single_byte():
     r = core.decode_record(bytes(rec), 0)
     assert r["Lambda"] == pytest.approx(129 / 128)
     assert r["AFR"] == pytest.approx(129 / 128 * 14.7)
+
+
+def test_knock_channels_present_and_sane():
+    body, _n, _ = core.read_records(SAMPLE)
+    r = core.decode_record(body, 0)
+    for name in ("KnockLevel", "KnockEngineNoise", "KnockIgnEvent"):
+        assert name in core.channel_names()
+    assert r["KnockLevel"] == 0                              # no knock in a gentle cruise
+    assert r["KnockEngineNoise"] == pytest.approx(1.882, abs=0.005)
+    assert r["KnockIgnEvent"] == 0

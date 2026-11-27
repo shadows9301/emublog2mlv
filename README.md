@@ -86,17 +86,18 @@ naïve `index / 25` drifts ~0.7% over a few minutes.
 
 ### Decoded channels
 
-31 measured channels plus 2 derived (`AFR`, `AFRTarget` = λ × 14.7):
+34 measured channels plus 2 derived (`AFR`, `AFRTarget` = λ × 14.7):
 
 `RPM`, `MAP`, `TPS`, `VE`, `IgnitionAngle`, `IgnFromTable`, `InjectorsPW`,
 `InjectorsDC`, `InjCalTime`, `ShortTermTrim`, `Lambda`, `LambdaTarget`, `IAT`,
 `ChargeTemp`, `CLT`, `OilTemp`, `OilPressure`, `FuelPressure`, `IATCorrection`,
 `Ethanol`, `AirFlow`, `CAM1valveDC`, `AccelEnrichment`, `AccelEnrichmentPW`,
 `KnockSensor`, `BatteryVoltage`, `BoostTarget`, `BoostDC`, `BoostDCFromTable`,
-`IdleTarget`, `FCustomCorrActive`.
+`IdleTarget`, `FCustomCorrActive`, `KnockLevel`, `KnockEngineNoise`,
+`KnockIgnEvent`.
 
-Still unmapped — each needs a drive that *exercises* it: knock level / ignition
-retard (a knock event), decel enrichment (overrun), warmup/afterstart (a cold
+Still unmapped — each needs a drive that *exercises* it: knock ignition
+retard, decel enrichment (overrun), warmup/afterstart (a cold
 start), boost PID correction (closed-loop boost), plus dwell, BARO, gear, vehicle
 speed, AFR2/Lambda2, and engine power/torque — they read flat in a gentle cruise.
 EGT is omitted (this car has no EGT sensor). See
