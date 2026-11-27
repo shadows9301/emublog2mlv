@@ -189,8 +189,9 @@ def check_trigger(log_path: str) -> dict:
     """Trigger / sync health without a trigger scope: sync losses
     (``TriggerSyncStatus`` < 2 while running, ``ECUState`` falling back),
     on which crank tooth the cam edge lands per RPM band (and how often it
-    flips between neighbouring teeth), and RPM anomalies (spikes, drops to 0,
-    saw-tooth). Use it to tell trigger faults from wheel hop / wheelspin.
+    flips between neighbouring teeth), lost / extra teeth (``tooth_errors``:
+    cam edge far from its usual tooth), ECU restarts while the engine runs,
+    and RPM anomalies (spikes, drops to 0, saw-tooth). Use it to tell trigger faults from wheel hop / wheelspin.
     """
     _require_file(log_path)
     return analysis.trigger_check(log_path)

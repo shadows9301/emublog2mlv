@@ -48,21 +48,38 @@ DEFAULT_FILTERS = {
 WB_NOT_READY = 129 / 128
 
 
-def wideband_not_ready(rows, min_s=1.0, tol=0.0015):
-    """True where lambda sits frozen at the "not ready" value (1.008) for at
-    least ``min_s`` seconds - the wideband is still heating up (or absent)."""
+def wideband_not_ready(rows, min_s=1.0, tol=0.0015, frozen_s=5.0,
+                       frozen_rpm_span=400, frozen_map_span=15):
+    """True where the logged lambda is not a live reading:
+
+    * frozen at the "not ready" value 1.008 for >= ``min_s`` (heater warm-up,
+      ~25-40 s after every start), or
+    * frozen at *any* identical value for >= ``frozen_s`` while RPM moved by
+      more than ``frozen_rpm_span`` or MAP by more than ``frozen_map_span`` -
+      a live wideband cannot stay bit-identical through that (seen after a
+      stall + quick restart: lambda held its last value for ~50 s).
+      The lean-saturated value on overrun cut (>= 1.85) is left to the
+      fuel-cut filters.
+    """
     n = len(rows)
-    flag = [abs(r.get("Lambda", 0) - WB_NOT_READY) < tol for r in rows]
     out = [False] * n
     i = 0
     while i < n:
-        if not flag[i]:
-            i += 1
-            continue
         k = i
-        while k + 1 < n and flag[k + 1]:
+        lam = rows[i].get("Lambda", 0)
+        while k + 1 < n and rows[k + 1].get("Lambda", 0) == lam:
             k += 1
-        if rows[k]["Time"] - rows[i]["Time"] >= min_s:
+        dur = rows[k]["Time"] - rows[i]["Time"]
+        bad = False
+        if abs(lam - WB_NOT_READY) < tol and dur >= min_s:
+            bad = True
+        elif dur >= frozen_s and lam < 1.85:
+            # ignore the last 0.5 s: the sensor lags a sudden blip
+            seg = [r for r in rows[i:k + 1] if r["Time"] <= rows[k]["Time"] - 0.5]
+            rpm = [r["RPM"] for r in seg]
+            mp = [r["MAP"] for r in seg]
+            bad = (max(rpm) - min(rpm) > frozen_rpm_span) or (max(mp) - min(mp) > frozen_map_span)
+        if bad:
             for m in range(i, k + 1):
                 out[m] = True
         i = k + 1
@@ -187,8 +204,8 @@ def _sample_limit(r, limits):
     return min(cands) if cands else None
 
 
-def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.25, max_spread=400,
-                 limit_rpm=None, margin=200, plateau=True):
+def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.5, max_spread=400,
+                 limit_rpm=None, margin=200, plateau=True, max_climb=60):
     """True where a rev limiter is (probably) cutting.
 
     Two detectors, OR-ed together:
@@ -224,9 +241,18 @@ def limiter_mask(rows, min_tps=60, min_rpm=4500, window_s=0.25, max_spread=400,
                 or seg[-1]["Time"] < times[i] + 0.8 * window_s:
             continue  # need the full window (no edge / gap artefacts)
         rpms = [s["RPM"] for s in seg]
-        if max(rpms) - min(rpms) <= max_spread and min(rpms) >= min_rpm:
+        # a limiter holds RPM: no net climb across the window.  A pull in a
+        # high gear also has a small spread but keeps climbing.
+        if max(rpms) - min(rpms) <= max_spread and min(rpms) >= min_rpm \
+                and abs(_climb(rpms)) <= max_climb:
             hit[i] = True
     return _pad(times, hit, window_s)
+
+
+def _climb(vals):
+    """Mean of the last third minus mean of the first third (robust to bounce)."""
+    k = max(1, len(vals) // 3)
+    return sum(vals[-k:]) / k - sum(vals[:k]) / k
 
 
 def _pad(times, flags, pad_s):
@@ -565,11 +591,42 @@ def _rpm_anomalies(rows, jump=800, back=300, saw_rpm=250, saw_n=4):
     return sorted(out, key=lambda e: e["t"])
 
 
-def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000)):
+def _tooth_errors(rows, run, min_rpm, near=1, gap_s=1.0):
+    """Lost / extra crank teeth show up as the cam edge landing on the "wrong"
+    tooth: the crank tooth counter is off, so ``CamSyncTooth`` jumps far from
+    its usual value (normal jitter is +-1 tooth).  Groups such samples
+    (RPM > ``min_rpm``) into events."""
+    if not run:
+        return {"normal_teeth": [], "events": [], "samples": 0}
+    cnt = {}
+    for r in run:
+        cnt[int(r["CamSyncTooth"])] = cnt.get(int(r["CamSyncTooth"]), 0) + 1
+    mode = max(cnt, key=cnt.get)
+    normal = {t for t in cnt if abs(t - mode) <= near}
+    bad = [r for r in run if r["RPM"] > min_rpm and int(r["CamSyncTooth"]) not in normal]
+    events = []
+    for r in bad:
+        if events and r["Time"] - events[-1]["t_end"] <= gap_s:
+            e = events[-1]
+            e["t_end"] = round(r["Time"], 3); e["samples"] += 1
+            e["teeth"] = sorted(set(e["teeth"]) | {int(r["CamSyncTooth"])})
+            e["rpm_max"] = max(e["rpm_max"], round(r["RPM"]))
+        else:
+            events.append({"t": round(r["Time"], 3), "t_end": round(r["Time"], 3),
+                           "samples": 1, "teeth": [int(r["CamSyncTooth"])],
+                           "rpm": round(r["RPM"]), "rpm_max": round(r["RPM"]),
+                           "map": round(r["MAP"])})
+    return {"normal_teeth": sorted(normal), "samples": len(bad), "events": events}
+
+
+def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000), min_rpm=600):
     """Trigger / sync health from a normal log (no trigger scope needed).
 
     * ``sync_losses`` — ``TriggerSyncStatus`` dropping below full sync (2)
-      after the engine reached it, or ``ECUState`` falling back from running.
+      while RPM > ``min_rpm`` (below that it is just the engine stopping), and
+      ``ecu_restart_while_running`` — ``ECUState`` falling back to 1 with the
+      engine turning (ECU reset or hard sync loss; the ECU re-enters
+      afterstart and restarts the wideband heater).
     * ``cam_tooth`` — on which crank tooth the cam edge is seen, per RPM band,
       and how often it flips.  A cam edge that sits on a tooth boundary flips
       between two neighbouring teeth; that is harmless while sync holds, but it
@@ -587,14 +644,24 @@ def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000)):
             st, es = int(r["TriggerSyncStatus"]), int(r.get("ECUState", 0))
             if st == 2:
                 synced = True
-            elif synced and r["RPM"] > 0:
-                losses.append({"t": round(r["Time"], 3), "sync_status": st,
-                               "ecu_state": es, "rpm": round(r["RPM"])})
-            if st == 0 and r["RPM"] == 0:
+            elif synced and r["RPM"] > min_rpm:
+                # below min_rpm it is just the engine stopping
+                losses.append({"t": round(r["Time"], 3), "kind": "sync_loss",
+                               "sync_status": st, "ecu_state": es, "rpm": round(r["RPM"])})
+            if r["RPM"] == 0:
                 synced = False  # engine stopped: next start is a new sync
-            if prev_state == 4 and es not in (4, 1) and r["RPM"] > 0:
-                losses.append({"t": round(r["Time"], 3), "kind": "ecu_state_drop",
-                               "ecu_state": es, "rpm": round(r["RPM"])})
+            if prev_state in (3, 4) and es < prev_state and es != 2 and r["RPM"] > min_rpm:
+                # ECU decided the engine had stopped while it was running: it
+                # re-enters afterstart and restarts the wideband heater (lambda
+                # reads 1.008 for ~25 s afterwards) - a reset or a hard sync loss
+                after = [x for x in rows[i:i + 60] if x["Time"] - r["Time"] <= 2.0]
+                wb_restart = sum(1 for x in after if abs(x.get("Lambda", 0) - WB_NOT_READY) < 0.0015) > len(after) // 2
+                losses.append({"t": round(r["Time"], 3), "kind": "ecu_restart_while_running",
+                               "ecu_state": es, "from_state": prev_state,
+                               "rpm": round(r["RPM"]), "map": round(r["MAP"]),
+                               "tps": round(r.get("TPS", 0)),
+                               "battery_v": round(r.get("BatteryVoltage", 0), 2),
+                               "wideband_restarted": wb_restart})
             prev_state = es
         res["sync_losses"] = losses
         first = next((r for r in rows if int(r["TriggerSyncStatus"]) == 2), None)
@@ -616,11 +683,17 @@ def trigger_check(log, rpm_bands=(0, 1200, 2500, 4000, 20000)):
         teeth = sorted({t for b in bands for t in b["teeth"]})
         res["cam_tooth"] = {"bands": bands, "teeth_seen": teeth,
                             "on_boundary": len(teeth) > 1}
+        res["tooth_errors"] = _tooth_errors(rows, run, min_rpm)
     res["rpm_anomalies"] = _rpm_anomalies(rows)
     if has_sync:
-        res["verdict"] = ("sync lost while running - check trigger wiring / sensors"
-                          if res["sync_losses"] else
-                          "no sync loss; RPM anomalies (if any) are mechanical (wheel hop / spin)")
+        te = res["tooth_errors"]["events"]
+        if res["sync_losses"]:
+            res["verdict"] = "sync lost / ECU restarted while running - check trigger wiring, sensors, grounds"
+        elif te:
+            res["verdict"] = ("cam edge seen on the wrong crank tooth while running (lost / extra "
+                              "teeth) - check trigger signal; sync held")
+        else:
+            res["verdict"] = "no sync loss, no tooth errors; RPM anomalies (if any) are mechanical (wheel hop / spin)"
     else:
         res["verdict"] = "no sync channels in this log: only RPM anomalies checked"
     return res
@@ -685,11 +758,27 @@ def warmup_idle(log, clt_step=5, max_tps=2.0, min_samples=20, lag_s=0.1):
                     "ignition control retarding to hold RPM (too much idle air)"}
 
 
+def _wb_ready(rows, wb, s, k, lead_s=2.0):
+    """Seconds from rows[s] until the wideband gives live readings: the end of a
+    not-ready run that begins within ``lead_s`` of the start (None if it never
+    did within the run)."""
+    t0 = rows[s]["Time"]
+    m = s
+    while m <= k and not wb[m] and rows[m]["Time"] - t0 <= lead_s:
+        m += 1
+    if m > k or not wb[m]:
+        return 0.0 if m > s else None
+    while m <= k and wb[m]:
+        m += 1
+    return round(rows[m]["Time"] - t0, 1) if m <= k else None
+
+
 def starts(log, stall_window_s=2.0):
     """Every engine start: cranking time (ECUState 2), time to full sync,
     afterstart phase, when the wideband became ready, and how the run ended.
 
-    ``end`` is ``"failed_start"`` (cranked, never ran), ``"stall?"`` (RPM was
+    ``end`` is ``"failed_start"`` (cranked, never ran), ``"ecu_reset_or_sync_loss"``
+    (ECUState fell to 1 while the engine was still turning), ``"stall?"`` (RPM was
     falling for ``stall_window_s`` before it stopped - key-off cuts fuel and
     RPM drops from a steady value) or ``"key_off?"``.
     """
@@ -699,7 +788,9 @@ def starts(log, stall_window_s=2.0):
     wb = wideband_not_ready(rows)
     out, i, n = [], 0, len(rows)
     while i < n:
-        if int(rows[i]["ECUState"]) != 2 or (i and int(rows[i - 1]["ECUState"]) == 2):
+        # a start = leaving state 1 (normally into 2 = cranking; straight into
+        # 3/4 after a log gap or when the ECU restarts with the engine turning)
+        if int(rows[i]["ECUState"]) == 1 or (i and int(rows[i - 1]["ECUState"]) != 1):
             i += 1
             continue
         s = i
@@ -710,12 +801,14 @@ def starts(log, stall_window_s=2.0):
         t0 = rows[s]["Time"]
         first = lambda cond: next((round(r["Time"] - t0, 2) for r in seg if cond(r)), None)
         t_run = first(lambda r: int(r["ECUState"]) >= 3)
-        e = {"t": round(t0, 2), "clt": rows[s].get("CLT"), "iat": rows[s].get("IAT"),
+        e = {"t": round(t0, 2),
+             "kind": ("restart_while_running" if rows[s]["RPM"] > 600 else
+                      "start" if int(rows[s]["ECUState"]) == 2 else "start_no_cranking_logged"),
+             "clt": rows[s].get("CLT"), "iat": rows[s].get("IAT"),
              "battery_min_v": round(min(r.get("BatteryVoltage", 0) for r in seg), 2),
              "crank_s": t_run, "full_sync_s": first(lambda r: int(r["TriggerSyncStatus"]) == 2),
              "afterstart_end_s": first(lambda r: int(r["ECUState"]) == 4),
-             "wideband_ready_s": next((round(rows[m]["Time"] - t0, 1) for m in range(s, k + 1)
-                                       if rows[m]["RPM"] > 300 and not wb[m]), None),
+             "wideband_ready_s": _wb_ready(rows, wb, s, k),
              "run_s": round(rows[k]["Time"] - t0, 1),
              "peak_rpm": round(max(r["RPM"] for r in seg))}
         if t_run is None:
@@ -726,7 +819,11 @@ def starts(log, stall_window_s=2.0):
             win = [r for r in running if last["Time"] - stall_window_s <= r["Time"]]
             falling = (len(win) >= 5 and win[0]["RPM"] - last["RPM"] > 300
                        and all(b["RPM"] <= a["RPM"] + 60 for a, b in zip(win, win[1:])))
-            e["end"] = "stall?" if falling else "key_off?"
+            nxt = rows[k + 1] if k + 1 < n else None
+            if nxt is not None and nxt["RPM"] > 600:
+                e["end"] = "ecu_reset_or_sync_loss"  # ECUState -> 1 with the engine turning
+            else:
+                e["end"] = "stall?" if falling else "key_off?"
             e["rpm_before_end"] = round(win[0]["RPM"]) if win else None
         out.append(e)
         i = k + 1

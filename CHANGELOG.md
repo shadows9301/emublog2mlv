@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.7.0 — 2026-11-27
+
+- `trigger_check()`:
+  - new `tooth_errors`: lost / extra crank teeth show up as the cam edge landing
+    on the "wrong" tooth (`CamSyncTooth` far from its usual value, normal jitter
+    +-1). Samples above `min_rpm` are grouped into events; the verdict reports
+    them even when sync held.
+  - new `ecu_restart_while_running`: ECUState drops from 3/4 back to 1 with the
+    engine turning (> 600 RPM) — ECU reset or hard sync loss (power / trigger).
+    Reports MAP, TPS, battery and whether the wideband restarted its warm-up.
+  - `sync_loss` only counts above `min_rpm` (600), so the normal sync drop while
+    the engine stops is no longer reported.
+- `starts()`: a start is any exit from ECUState 1 (also straight into 3/4 after
+  a log gap); `kind` = start / start_no_cranking_logged / restart_while_running;
+  new end `ecu_reset_or_sync_loss`; `wideband_ready_s` = end of the warm-up run.
+- `wideband_not_ready()`: also flags a frozen wideband — any value held >= 5 s
+  while RPM moved > 400 or MAP > 15 kPa (seen for 52 s after a stall).
+- `limiter_mask`: plateau detection needs RPM to stop climbing (`max_climb`,
+  0.5 s window), so slow high-gear pulls are no longer taken for the limiter.
+
 ## 1.6.0 — 2026-11-27
 
 - Wideband warm-up filter: for ~25-40 s after every start the ECU logs lambda

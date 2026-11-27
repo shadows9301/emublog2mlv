@@ -77,7 +77,7 @@ Tools exposed:
 | `suggest_ve(log_path, tune_path, ...)` | Suggested `veTable` values from the log |
 | `find_knock(log_path)` | Knock events with ignition retard (vs table), CEL and cylinders |
 | `find_cel(log_path)` | Check-engine spans with decoded bits |
-| `check_trigger(log_path)` | Sync losses, cam-edge tooth per RPM band, RPM spikes / saw-tooth |
+| `check_trigger(log_path)` | Sync losses, ECU restarts while running, lost/extra teeth (cam edge on the wrong tooth), cam-edge tooth per RPM band, RPM spikes / saw-tooth |
 | `check_warmup(log_path, clt_step=5)` | Idle per CLT band: RPM vs target, lambda vs target, warm-up enrichment, idle ignition correction |
 | `find_starts(log_path)` | Each start: cranking time, sync, afterstart, wideband ready, stall / key-off |
 | `find_limiter(log_path, tune_path=None)` | Rev-limiter spans: tune limits per sample (main + enabled CLT/oil-temp protections) + RPM-plateau fallback (lambda there is unreliable) |

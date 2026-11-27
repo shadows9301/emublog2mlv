@@ -192,3 +192,29 @@ def test_starts_stall_and_key_off():
     st = analysis.starts(rows)["starts"]
     assert [s["end"] for s in st] == ["stall?", "key_off?", "failed_start"]
     assert st[0]["crank_s"] == pytest.approx(1.06, abs=0.05)
+
+
+def test_ecu_restart_while_running_and_engine_stop():
+    rows = [_trow(i * 0.04, 2000) for i in range(30)]
+    rows.append(_trow(1.2, 2050, sync=2, state=1))            # ECU drops to key-on
+    rows += [_row(1.24 + i * 0.04, RPM=2000, TriggerSyncStatus=2, ECUState=3,
+                  CamSyncTooth=49, Lambda=129 / 128) for i in range(40)]
+    rows += [_trow(2.9 + i * 0.04, 500 - i * 50, sync=1, state=4) for i in range(10)]  # stopping
+    losses = analysis.trigger_check(rows)["sync_losses"]
+    kinds = [x["kind"] for x in losses]
+    assert kinds == ["ecu_restart_while_running"]
+    assert losses[0]["wideband_restarted"] is True
+
+
+def test_limiter_plateau_ignores_slow_high_gear_pull():
+    rows = [_row(i * 0.04, TPS=100, RPM=4400 + i * 4) for i in range(80)]  # +100 rpm/s
+    assert analysis.limiter_events(rows)["events"] == []
+
+
+def test_tooth_errors_from_cam_tooth():
+    rows = [_trow(i * 0.04, 2500, tooth=49 + (i % 7 == 0)) for i in range(200)]
+    rows[100]["CamSyncTooth"] = 1
+    rows[101]["CamSyncTooth"] = 13
+    te = analysis.trigger_check(rows)["tooth_errors"]
+    assert te["normal_teeth"] == [49, 50]
+    assert te["samples"] == 2 and te["events"][0]["teeth"] == [1, 13]
